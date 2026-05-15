@@ -17,42 +17,69 @@ export const searchBooks = action({
     // Si on n'a ni query ni année, on ne fait pas de recherche vide
     if (qParts.length === 0 && !args.author && !args.subject) return [];
 
-    let searchUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(qParts.join(" "))}`;
-    
-    // On ajoute systématiquement language:fre pour filtrer les résultats francophones
-    // et on demande le champ 'editions' pour récupérer les titres localisés
-    // ainsi que 'series_name' et 'series_position' pour les numéros de tomes
-    searchUrl += `&language=fre&fields=key,title,author_name,cover_i,isbn,first_publish_year,subject,number_of_pages_median,editions,series_name,series_position`;
+    const queryKey = JSON.stringify({
+      q: args.query?.toLowerCase().trim() || "",
+      a: args.author?.toLowerCase().trim() || "",
+      y: args.year || "",
+      s: args.subject?.toLowerCase().trim() || "",
+    });
 
-    if (args.author) {
-      searchUrl += `&author=${encodeURIComponent(args.author)}`;
+    // 1. Vérification du cache (24h)
+    const cached = await ctx.runQuery(api.books.getSearchCache, { queryKey });
+    if (cached && Date.now() - cached.updatedAt < 1000 * 60 * 60 * 24) {
+      console.log(`Cache hit for the search: ${queryKey}`);
+      return cached.results;
     }
-    if (args.subject) {
-      searchUrl += `&subject=${encodeURIComponent(args.subject)}`;
+
+    console.log(
+      `Cache not found for the search: ${queryKey}, calling OL API...`,
+    );
+
+    const fields =
+      "key,title,author_name,cover_i,isbn,first_publish_year,subject,number_of_pages_median,editions,series_name,series_position,language";
+    const authorParam = args.author
+      ? `&author=${encodeURIComponent(args.author)}`
+      : "";
+    const subjectParam = args.subject
+      ? `&subject=${encodeURIComponent(args.subject)}`
+      : "";
+
+    // FONCTION DE RECHERCHE RÉUTILISABLE
+    const performSearch = async (useLanguageFilter: boolean) => {
+      let url = `https://openlibrary.org/search.json?q=${encodeURIComponent(qParts.join(" "))}`;
+      if (useLanguageFilter) url += "&language=fre";
+      url += `&fields=${fields}${authorParam}${subjectParam}&limit=20`;
+
+      const res = await fetch(url);
+      const data = await res.json();
+      return data.docs || [];
+    };
+
+    // ÉTAPE 1 : On tente en français
+    let docs = await performSearch(true);
+
+    // ÉTAPE 2 : Si vide, on tente sans filtre
+    if (docs.length === 0) {
+      docs = await performSearch(false);
     }
 
-    searchUrl += "&limit=20";
-
-    const response = await fetch(searchUrl);
-    const data = await response.json();
-
-    return (data.docs || []).map((doc: any) => {
+    const finalResults = docs.map((doc: any) => {
       const isbn = doc.isbn?.[0];
-      // On tente de récupérer le titre et la couverture de l'édition française (prioritaire pour l'affichage)
-      const editionDoc = doc.editions?.docs?.[0];
+      // On cherche une édition qui a une couverture parmi les résultats de l'API
+      const editionDoc = doc.editions?.docs?.find((ed: any) => ed.cover_i) || doc.editions?.docs?.[0];
       let localizedTitle = editionDoc?.title || doc.title;
       const localizedCoverId = editionDoc?.cover_i || doc.cover_i;
 
-      // Ajout du numéro de tome si disponible
       if (doc.series_position?.[0]) {
         localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
       }
 
-      const editionKey = editionDoc?.key || doc.key;
+      const workId = doc.key?.split("/").filter(Boolean).pop();
       return {
-        olid: editionKey?.split("/").filter(Boolean).pop(),
+        olid: workId,
         title: localizedTitle,
         author: doc.author_name?.join(", ") || "Auteur Inconnu",
+        coverId: localizedCoverId?.toString() || null,
         primaryCover: localizedCoverId
           ? `https://covers.openlibrary.org/b/id/${localizedCoverId}-L.jpg`
           : isbn
@@ -66,6 +93,14 @@ export const searchBooks = action({
         categories: doc.subject?.slice(0, 3) || [],
       };
     });
+
+    // 2. Mise à jour du cache
+    await ctx.runMutation(api.books.updateSearchCache, {
+      queryKey,
+      results: finalResults,
+    });
+
+    return finalResults;
   },
 });
 
@@ -105,10 +140,10 @@ export const getTrendingBooks = action({
           localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
         }
 
-        const editionKey = editionDoc?.key || doc.key;
+        const workId = doc.key?.split("/").filter(Boolean).pop();
 
         return {
-            olid: editionKey?.split("/").filter(Boolean).pop(),
+          olid: workId,
           title: localizedTitle,
           author: doc.author_name?.join(", ") || "Auteur Inconnu",
           primaryCover: localizedCoverId
@@ -155,18 +190,65 @@ export const updateTrendingCache = mutation({
   },
 });
 
+export const getSearchCache = query({
+  args: { queryKey: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("search_cache")
+      .withIndex("by_queryKey", (q) => q.eq("queryKey", args.queryKey))
+      .unique();
+  },
+});
+
+export const updateSearchCache = mutation({
+  args: { queryKey: v.string(), results: v.array(v.any()) },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("search_cache")
+      .withIndex("by_queryKey", (q) => q.eq("queryKey", args.queryKey))
+      .unique();
+
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        results: args.results,
+        updatedAt: Date.now(),
+      });
+    } else {
+      await ctx.db.insert("search_cache", {
+        queryKey: args.queryKey,
+        results: args.results,
+        updatedAt: Date.now(),
+      });
+    }
+  },
+});
 
 export const getBookDetails = action({
-  args: { olid: v.string() },
+  args: { olid: v.string(), coverId: v.optional(v.string()) },
   handler: async (ctx, args) => {
-    // olid peut être un identifiant de Work (W) ou d'Edition (M)
+    // 1. VÉRIFICATION EN BASE DE DONNÉES
+    // On utilise une query interne pour vérifier si on connaît déjà ce livre
+    const existingBook = await ctx.runQuery(api.books.getBookByOlid, {
+      olid: args.olid,
+    });
+    if (existingBook) {
+      console.log(`Book found in cache for ${args.olid}`);
+      return {
+        ...existingBook,
+        primaryCover: existingBook.coverUrl,
+        fallbackCover: null,
+      };
+    }
+
+    console.log(`No cache found for ${args.olid}, calling Open Library API...`);
+
+    // 2. RÉCUPÉRATION API (si non trouvé en base)
     const isEdition = args.olid.endsWith("M");
     let workData: any = null;
     let primaryEdition: any = null;
     let workId = args.olid;
 
     if (isEdition) {
-      // Si c'est une édition, on récupère d'abord ses détails pour trouver le Work
       try {
         const edResp = await fetch(
           `https://openlibrary.org/books/${args.olid}.json`,
@@ -180,7 +262,6 @@ export const getBookDetails = action({
       }
     }
 
-    // Récupération des données du Work
     try {
       const workResp = await fetch(
         `https://openlibrary.org/works/${workId}.json`,
@@ -189,31 +270,37 @@ export const getBookDetails = action({
     } catch (e) {
       console.error("Erreur work fetch", e);
       if (!primaryEdition) return null;
-      // On continue avec l'édition si on l'a
     }
 
-    // Si on n'a pas encore d'édition primaire ou si elle n'est pas en français,
-    // on cherche une édition française associée au Work
     const isFrench = (ed: any) =>
       ed?.languages?.some((l: any) => l.key === "/languages/fre");
+    const isEnglish = (ed: any) =>
+      ed?.languages?.some((l: any) => l.key === "/languages/eng");
 
+    let allEditions: any[] = [];
     if (!primaryEdition || !isFrench(primaryEdition)) {
       try {
-        // On cherche parmi les 100 premières éditions
         const editionsResp = await fetch(
           `https://openlibrary.org/works/${workId}/editions.json?limit=100`,
         );
         const editionsData = await editionsResp.json();
-        const frenchEdition = editionsData.entries?.find(isFrench);
+        allEditions = editionsData.entries || [];
+
+        const frenchEdition = allEditions.find(isFrench);
+        const englishEdition = allEditions.find(isEnglish);
+
         if (frenchEdition) {
           primaryEdition = frenchEdition;
+        } else if (englishEdition) {
+          primaryEdition = englishEdition;
+        } else if (allEditions.length > 0) {
+          primaryEdition = allEditions[0];
         }
       } catch (e) {
         console.error("Erreur editions list fetch", e);
       }
     }
 
-    // Récupération de l'auteur (via le Work ou l'Edition)
     let authorName = "Auteur Inconnu";
     const authors = workData?.authors || primaryEdition?.authors;
     if (authors && authors.length > 0) {
@@ -231,51 +318,81 @@ export const getBookDetails = action({
       }
     }
 
-    // Extraction des métadonnées avec priorité à l'édition (Française si possible)
     let title = primaryEdition?.title || workData?.title || "Titre Inconnu";
-    
-    // Ajout du numéro de tome si disponible (via le Work)
-    const seriesPosition = workData?.series?.[0]?.position || workData?.series_position?.[0];
-    if (seriesPosition) {
-      title = `${title} (Tome ${seriesPosition})`;
-    }
-    
-    // Normalisation de la description (peut être string ou {value: string})
-    const getDescription = (obj: any) => {
+    const seriesPosition =
+      workData?.series?.[0]?.position || workData?.series_position?.[0];
+    if (seriesPosition) title = `${title} (Tome ${seriesPosition})`;
+
+    const getDescriptionText = (obj: any) => {
       if (!obj) return "";
       if (typeof obj === "string") return obj;
       return obj.value || "";
     };
 
-    const description = 
-      getDescription(primaryEdition?.description) || 
-      getDescription(workData?.description) || 
+    const description =
+      getDescriptionText(primaryEdition?.description) ||
+      getDescriptionText(workData?.description) ||
       "";
 
-    const coverId = primaryEdition?.covers?.[0] || workData?.covers?.[0];
-    const pageCount = primaryEdition?.number_of_pages || workData?.number_of_pages || null;
-    const isbn = primaryEdition?.isbn_13?.[0] || primaryEdition?.isbn_10?.[0] || null;
+    // RECHERCHE DE COUVERTURE ROBUSTE
+    // On utilise en priorité le coverId passé par le frontend (cohérence search -> details)
+    let coverId = args.coverId || primaryEdition?.covers?.[0] || workData?.covers?.[0];
 
-    return {
+    // Si toujours pas de couverture, on cherche dans TOUTES les éditions récupérées
+    if (!coverId && allEditions.length > 0) {
+      const editionWithCover = allEditions.find(
+        (ed) => ed.covers && ed.covers.length > 0,
+      );
+      if (editionWithCover) {
+        coverId = editionWithCover.covers[0];
+      }
+    }
+    const pageCount =
+      primaryEdition?.number_of_pages || workData?.number_of_pages || null;
+    const isbn =
+      primaryEdition?.isbn_13?.[0] || primaryEdition?.isbn_10?.[0] || null;
+
+    const bookData = {
       olid: workId,
-      editionOlid: isEdition ? args.olid : (primaryEdition?.key?.split("/").pop() || null),
       title: title,
       author: authorName,
       primaryCover: coverId
+        ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+        : null,
+      coverUrl: coverId
         ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
         : null,
       fallbackCover: null,
       description: description,
       isbn: isbn,
       publishedDate: (() => {
-        const rawDate = primaryEdition?.publish_date || workData?.first_publish_date || workData?.created?.value;
+        const rawDate =
+          primaryEdition?.publish_date || workData?.first_publish_date;
         if (!rawDate) return "Date inconnue";
         const yearMatch = rawDate.match(/\d{4}/);
         return yearMatch ? yearMatch[0] : rawDate;
       })(),
-      pageCount: pageCount,
-      categories: (primaryEdition?.subjects || workData?.subjects || []).slice(0, 5),
+      pageCount: pageCount || undefined,
+      categories: (primaryEdition?.subjects || workData?.subjects || []).slice(
+        0,
+        5,
+      ),
     };
+
+    // 3. SAUVEGARDE EN BASE POUR LES PROCHAINS UTILISATEURS
+    await ctx.runMutation(api.books.getOrCreateBook, bookData);
+
+    return bookData;
+  },
+});
+
+export const getBookByOlid = query({
+  args: { olid: v.string() },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("books")
+      .withIndex("by_olid", (q) => q.eq("olid", args.olid))
+      .unique();
   },
 });
 
@@ -287,6 +404,12 @@ export const getOrCreateBook = mutation({
     isbn: v.optional(v.union(v.string(), v.null())),
     coverUrl: v.optional(v.union(v.string(), v.null())),
     description: v.optional(v.union(v.string(), v.null())),
+    pageCount: v.optional(v.number()),
+    publishedDate: v.optional(v.string()),
+    categories: v.optional(v.array(v.string())),
+    // Champs temporaires pour le frontend, non stockés en base
+    primaryCover: v.optional(v.union(v.string(), v.null())),
+    fallbackCover: v.optional(v.union(v.string(), v.null())),
   },
   handler: async (ctx, args) => {
     const existing = await ctx.db
@@ -296,9 +419,9 @@ export const getOrCreateBook = mutation({
 
     if (existing) return existing._id;
 
-    return await ctx.db.insert("books", {
-      ...args,
-    });
+    // On ne garde que les champs définis dans le schéma pour l'insertion
+    const { primaryCover, fallbackCover, ...dbFields } = args;
+    return await ctx.db.insert("books", dbFields);
   },
 });
 
@@ -331,9 +454,9 @@ export const getRandomBook = action({
         localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
       }
 
-      const editionKey = editionDoc?.key || doc.key;
+      const workId = doc.key?.split("/").filter(Boolean).pop();
       return {
-        olid: editionKey?.split("/").filter(Boolean).pop(),
+        olid: workId,
         title: localizedTitle,
         author: doc.author_name?.join(", ") || "Auteur Inconnu",
         primaryCover: localizedCoverId

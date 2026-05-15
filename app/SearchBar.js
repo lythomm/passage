@@ -1,13 +1,26 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { Search } from "lucide-react";
 
 export function SearchBar() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const [query, setQuery] = useState(searchParams.get("q") || "");
+  const [query, setQuery] = useState(
+    searchParams.get("q") || 
+    searchParams.get("author") || 
+    searchParams.get("year") || 
+    ""
+  );
+
+  // Synchronise l'input avec l'URL (q, auteur ou année)
+  useEffect(() => {
+    const q = searchParams.get("q");
+    const author = searchParams.get("author");
+    const year = searchParams.get("year");
+    setQuery(q || author || year || "");
+  }, [searchParams]);
 
   const handleSubmit = (e) => {
     e.preventDefault();

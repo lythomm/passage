@@ -115,7 +115,7 @@ function HomeContent() {
           {displayedBooks.map((book, index) => (
             <Link
               key={book.olid || `book-${index}`}
-              href={book.olid ? `/books/${book.olid}` : "#"}
+              href={book.olid ? `/books/${book.olid}${book.coverId ? `?coverId=${book.coverId}` : ""}` : "#"}
               className={`book-card group flex flex-col items-start text-left h-full ${!book.olid ? "pointer-events-none opacity-50" : ""}`}
               style={{ animationDelay: `${index * 50}ms` }}
             >

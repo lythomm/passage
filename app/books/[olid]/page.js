@@ -1,7 +1,7 @@
 "use client";
 
-import { useParams, useRouter } from "next/navigation";
-import { useState, useEffect } from "react";
+import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useState, useEffect, useRef } from "react";
 import { useQuery, useMutation, useAction } from "convex/react";
 import { api } from "../../../convex/_generated/api";
 import { Authenticated, Unauthenticated } from "convex/react";
@@ -39,6 +39,7 @@ export default function BookPage() {
   const [bookData, setBookData] = useState(null);
   const [loading, setLoading] = useState(true);
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const fetchedOlid = useRef(null);
 
   const getBookDetails = useAction(api.books.getBookDetails);
   const getOrCreateBook = useMutation(api.books.getOrCreateBook);
@@ -84,15 +85,25 @@ export default function BookPage() {
     };
   }, [isModalOpen]);
 
+  const searchParams = useSearchParams();
+  const urlCoverId = searchParams.get("coverId");
+
   useEffect(() => {
+    if (fetchedOlid.current === olid) return;
+    
     async function fetchBook() {
       try {
-        const result = await getBookDetails({ olid: olid });
+        fetchedOlid.current = olid;
+        const result = await getBookDetails({ 
+          olid: olid,
+          coverId: urlCoverId || undefined 
+        });
         if (result) {
           setBookData(result);
         }
       } catch (err) {
         console.error(err);
+        fetchedOlid.current = null; // Reset on error to allow retry
       } finally {
         setLoading(false);
       }
