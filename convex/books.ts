@@ -10,11 +10,19 @@ export const searchBooks = action({
     subject: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
-    let qParts = ["language:fre"];
+    let qParts = [];
     if (args.query) qParts.push(args.query);
     if (args.year) qParts.push(`first_publish_year:${args.year}`);
 
-    let searchUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(qParts.join(" "))}&fields=key,title,author_name,cover_i,isbn,first_publish_year,subject,number_of_pages_median`;
+    // Si on n'a ni query ni année, on ne fait pas de recherche vide
+    if (qParts.length === 0 && !args.author && !args.subject) return [];
+
+    let searchUrl = `https://openlibrary.org/search.json?q=${encodeURIComponent(qParts.join(" "))}`;
+    
+    // On ajoute systématiquement language:fre pour filtrer les résultats francophones
+    // et on demande le champ 'editions' pour récupérer les titres localisés
+    // ainsi que 'series_name' et 'series_position' pour les numéros de tomes
+    searchUrl += `&language=fre&fields=key,title,author_name,cover_i,isbn,first_publish_year,subject,number_of_pages_median,editions,series_name,series_position`;
 
     if (args.author) {
       searchUrl += `&author=${encodeURIComponent(args.author)}`;
@@ -29,15 +37,24 @@ export const searchBooks = action({
     const data = await response.json();
 
     return (data.docs || []).map((doc: any) => {
-      const coverId = doc.cover_i;
       const isbn = doc.isbn?.[0];
+      // On tente de récupérer le titre et la couverture de l'édition française (prioritaire pour l'affichage)
+      const editionDoc = doc.editions?.docs?.[0];
+      let localizedTitle = editionDoc?.title || doc.title;
+      const localizedCoverId = editionDoc?.cover_i || doc.cover_i;
 
-        return {
-        googleBooksId: doc.key.split("/").pop(),
-        title: doc.title,
+      // Ajout du numéro de tome si disponible
+      if (doc.series_position?.[0]) {
+        localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
+      }
+
+      const editionKey = editionDoc?.key || doc.key;
+      return {
+        olid: editionKey?.split("/").filter(Boolean).pop(),
+        title: localizedTitle,
         author: doc.author_name?.join(", ") || "Auteur Inconnu",
-        primaryCover: coverId
-          ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+        primaryCover: localizedCoverId
+          ? `https://covers.openlibrary.org/b/id/${localizedCoverId}-L.jpg`
           : isbn
             ? `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=404`
             : null,
@@ -58,11 +75,11 @@ export const getTrendingBooks = action({
     const cached = await ctx.runQuery(api.books.getCachedTrending);
     const now = Date.now();
 
-    // Force le rafraîchissement si le cache contient des IDs Google (qui n'ont pas de préfixe OL)
+    // Force le rafraîchissement si le cache contient d'anciens IDs (format différent)
     const isOldCache =
       cached &&
       cached.books.length > 0 &&
-      !cached.books[0].googleBooksId.startsWith("OL");
+      !cached.books[0]?.olid?.startsWith("OL");
 
     // Cache de 12h pour Open Library (plus stable)
     if (cached && !isOldCache && now - cached.updatedAt < 1000 * 60 * 60 * 12) {
@@ -72,21 +89,30 @@ export const getTrendingBooks = action({
     try {
       // On récupère un plus grand pool (100 livres) pour pouvoir mélanger
       const response = await fetch(
-        `https://openlibrary.org/search.json?q=language:fre&sort=trending&limit=100`,
+        `https://openlibrary.org/search.json?q=language:fre&sort=trending&limit=100&fields=key,title,author_name,cover_i,isbn,subject,editions,series_position`,
       );
       const data = await response.json();
 
       // On mélange et on prend les 15 premiers
       const allBooks = (data.docs || []).map((doc: any) => {
-        const coverId = doc.cover_i;
         const isbn = doc.isbn?.[0];
+        const editionDoc = doc.editions?.docs?.[0];
+        let localizedTitle = editionDoc?.title || doc.title;
+        const localizedCoverId = editionDoc?.cover_i || doc.cover_i;
+
+        // Ajout du numéro de tome si disponible
+        if (doc.series_position?.[0]) {
+          localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
+        }
+
+        const editionKey = editionDoc?.key || doc.key;
 
         return {
-          googleBooksId: doc.key.split("/").pop(),
-          title: doc.title,
+            olid: editionKey?.split("/").filter(Boolean).pop(),
+          title: localizedTitle,
           author: doc.author_name?.join(", ") || "Auteur Inconnu",
-          primaryCover: coverId
-            ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+          primaryCover: localizedCoverId
+            ? `https://covers.openlibrary.org/b/id/${localizedCoverId}-L.jpg`
             : isbn
               ? `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=404`
               : null,
@@ -102,7 +128,8 @@ export const getTrendingBooks = action({
       await ctx.runMutation(api.books.updateTrendingCache, { books });
       return books;
     } catch (err) {
-      return cached?.books || [];
+      console.error("Trending fetch failed:", err);
+      return !isOldCache ? cached?.books || [] : [];
     }
   },
 });
@@ -128,77 +155,133 @@ export const updateTrendingCache = mutation({
   },
 });
 
+
 export const getBookDetails = action({
-  args: { googleBooksId: v.string() },
+  args: { olid: v.string() },
   handler: async (ctx, args) => {
-    // googleBooksId est ici un identifiant Open Library (ex: OL12345W)
-    const response = await fetch(
-      `https://openlibrary.org/works/${args.googleBooksId}.json`,
-    );
-    const data = await response.json();
+    // olid peut être un identifiant de Work (W) ou d'Edition (M)
+    const isEdition = args.olid.endsWith("M");
+    let workData: any = null;
+    let primaryEdition: any = null;
+    let workId = args.olid;
 
-    // Récupération de l'auteur
-    let authorName = "Auteur Inconnu";
-    if (data.authors && data.authors.length > 0) {
+    if (isEdition) {
+      // Si c'est une édition, on récupère d'abord ses détails pour trouver le Work
       try {
-        const authorResponse = await fetch(
-          `https://openlibrary.org${data.authors[0].author.key}.json`,
+        const edResp = await fetch(
+          `https://openlibrary.org/books/${args.olid}.json`,
         );
-        const authorData = await authorResponse.json();
-        authorName = authorData.name;
-      } catch (e) {
-        console.error("Erreur lors de la récupération de l'auteur", e);
-      }
-    }
-
-    const coverId = data.covers?.[0];
-    const description =
-      typeof data.description === "string"
-        ? data.description
-        : data.description?.value || "";
-
-    // Tentative de récupération du nombre de pages via les éditions
-    let pageCount = data.number_of_pages || null;
-    if (!pageCount) {
-      try {
-        const editionsResponse = await fetch(
-          `https://openlibrary.org/works/${args.googleBooksId}/editions.json?limit=1`,
-        );
-        const editionsData = await editionsResponse.json();
-        if (editionsData.entries && editionsData.entries.length > 0) {
-          pageCount = editionsData.entries[0].number_of_pages || null;
+        primaryEdition = await edResp.json();
+        if (primaryEdition.works && primaryEdition.works.length > 0) {
+          workId = primaryEdition.works[0].key.split("/").pop();
         }
       } catch (e) {
-        console.error("Erreur lors de la récupération du nombre de pages", e);
+        console.error("Erreur edition fetch", e);
       }
     }
 
+    // Récupération des données du Work
+    try {
+      const workResp = await fetch(
+        `https://openlibrary.org/works/${workId}.json`,
+      );
+      workData = await workResp.json();
+    } catch (e) {
+      console.error("Erreur work fetch", e);
+      if (!primaryEdition) return null;
+      // On continue avec l'édition si on l'a
+    }
+
+    // Si on n'a pas encore d'édition primaire ou si elle n'est pas en français,
+    // on cherche une édition française associée au Work
+    const isFrench = (ed: any) =>
+      ed?.languages?.some((l: any) => l.key === "/languages/fre");
+
+    if (!primaryEdition || !isFrench(primaryEdition)) {
+      try {
+        // On cherche parmi les 100 premières éditions
+        const editionsResp = await fetch(
+          `https://openlibrary.org/works/${workId}/editions.json?limit=100`,
+        );
+        const editionsData = await editionsResp.json();
+        const frenchEdition = editionsData.entries?.find(isFrench);
+        if (frenchEdition) {
+          primaryEdition = frenchEdition;
+        }
+      } catch (e) {
+        console.error("Erreur editions list fetch", e);
+      }
+    }
+
+    // Récupération de l'auteur (via le Work ou l'Edition)
+    let authorName = "Auteur Inconnu";
+    const authors = workData?.authors || primaryEdition?.authors;
+    if (authors && authors.length > 0) {
+      try {
+        const authorKey = authors[0].author?.key || authors[0].key;
+        if (authorKey) {
+          const authorResponse = await fetch(
+            `https://openlibrary.org${authorKey}.json`,
+          );
+          const authorData = await authorResponse.json();
+          authorName = authorData.name;
+        }
+      } catch (e) {
+        console.error("Erreur author fetch", e);
+      }
+    }
+
+    // Extraction des métadonnées avec priorité à l'édition (Française si possible)
+    let title = primaryEdition?.title || workData?.title || "Titre Inconnu";
+    
+    // Ajout du numéro de tome si disponible (via le Work)
+    const seriesPosition = workData?.series?.[0]?.position || workData?.series_position?.[0];
+    if (seriesPosition) {
+      title = `${title} (Tome ${seriesPosition})`;
+    }
+    
+    // Normalisation de la description (peut être string ou {value: string})
+    const getDescription = (obj: any) => {
+      if (!obj) return "";
+      if (typeof obj === "string") return obj;
+      return obj.value || "";
+    };
+
+    const description = 
+      getDescription(primaryEdition?.description) || 
+      getDescription(workData?.description) || 
+      "";
+
+    const coverId = primaryEdition?.covers?.[0] || workData?.covers?.[0];
+    const pageCount = primaryEdition?.number_of_pages || workData?.number_of_pages || null;
+    const isbn = primaryEdition?.isbn_13?.[0] || primaryEdition?.isbn_10?.[0] || null;
+
     return {
-      googleBooksId: args.googleBooksId,
-      title: data.title,
+      olid: workId,
+      editionOlid: isEdition ? args.olid : (primaryEdition?.key?.split("/").pop() || null),
+      title: title,
       author: authorName,
       primaryCover: coverId
         ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
         : null,
       fallbackCover: null,
       description: description,
-      isbn: null,
+      isbn: isbn,
       publishedDate: (() => {
-        const rawDate = data.first_publish_date || data.created?.value;
+        const rawDate = primaryEdition?.publish_date || workData?.first_publish_date || workData?.created?.value;
         if (!rawDate) return "Date inconnue";
-        // Si c'est une date ISO, on extrait l'année
         const yearMatch = rawDate.match(/\d{4}/);
         return yearMatch ? yearMatch[0] : rawDate;
       })(),
       pageCount: pageCount,
-      categories: data.subjects?.slice(0, 5) || [],
+      categories: (primaryEdition?.subjects || workData?.subjects || []).slice(0, 5),
     };
   },
 });
 
 export const getOrCreateBook = mutation({
   args: {
-    googleBooksId: v.string(),
+    olid: v.string(),
     title: v.string(),
     author: v.string(),
     isbn: v.optional(v.union(v.string(), v.null())),
@@ -208,9 +291,7 @@ export const getOrCreateBook = mutation({
   handler: async (ctx, args) => {
     const existing = await ctx.db
       .query("books")
-      .withIndex("by_google_id", (q) =>
-        q.eq("googleBooksId", args.googleBooksId),
-      )
+      .withIndex("by_olid", (q) => q.eq("olid", args.olid))
       .unique();
 
     if (existing) return existing._id;
@@ -233,22 +314,30 @@ export const getRandomBook = action({
     try {
       // On tire un livre au hasard parmi les livres en français
       const response = await fetch(
-        `https://openlibrary.org/search.json?q=language:fre&sort=random&limit=1`,
+        `https://openlibrary.org/search.json?q=language:fre&sort=random&limit=1&fields=key,title,author_name,cover_i,isbn,first_sentence,editions,series_position`,
       );
       const data = await response.json();
 
       const doc = data.docs?.[0];
       if (!doc) return null;
 
-      const coverId = doc.cover_i;
       const isbn = doc.isbn?.[0];
+      const editionDoc = doc.editions?.docs?.[0];
+      let localizedTitle = editionDoc?.title || doc.title;
+      const localizedCoverId = editionDoc?.cover_i || doc.cover_i;
 
+      // Ajout du numéro de tome si disponible
+      if (doc.series_position?.[0]) {
+        localizedTitle = `${localizedTitle} (Tome ${doc.series_position[0]})`;
+      }
+
+      const editionKey = editionDoc?.key || doc.key;
       return {
-        googleBooksId: doc.key.split("/").pop(),
-        title: doc.title,
+        olid: editionKey?.split("/").filter(Boolean).pop(),
+        title: localizedTitle,
         author: doc.author_name?.join(", ") || "Auteur Inconnu",
-        primaryCover: coverId
-          ? `https://covers.openlibrary.org/b/id/${coverId}-L.jpg`
+        primaryCover: localizedCoverId
+          ? `https://covers.openlibrary.org/b/id/${localizedCoverId}-L.jpg`
           : isbn
             ? `https://covers.openlibrary.org/b/isbn/${isbn}-L.jpg?default=404`
             : null,

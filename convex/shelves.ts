@@ -52,15 +52,15 @@ export const getBookStatus = query({
   },
 });
 
-export const getUserBookStatusByGoogleId = query({
-  args: { googleBooksId: v.string() },
+export const getUserBookStatusByOlid = query({
+  args: { olid: v.string() },
   handler: async (ctx, args) => {
     const userId = await getAuthUserId(ctx);
     if (!userId) return null;
 
     const book = await ctx.db
       .query("books")
-      .withIndex("by_google_id", (q) => q.eq("googleBooksId", args.googleBooksId))
+      .withIndex("by_olid", (q) => q.eq("olid", args.olid))
       .unique();
 
     if (!book) return null;

@@ -34,7 +34,7 @@ function ReviewContent({ content }) {
 }
 
 export default function BookPage() {
-  const { googleId } = useParams();
+  const { olid } = useParams();
   const router = useRouter();
   const [bookData, setBookData] = useState(null);
   const [loading, setLoading] = useState(true);
@@ -45,8 +45,8 @@ export default function BookPage() {
   const updateShelf = useMutation(api.shelves.updateShelf);
   const addReview = useMutation(api.reviews.addReview);
 
-  const userBook = useQuery(api.shelves.getUserBookStatusByGoogleId, {
-    googleBooksId: googleId,
+  const userBook = useQuery(api.shelves.getUserBookStatusByOlid, {
+    olid: olid,
   });
   const userReview = useQuery(
     api.reviews.getUserReview,
@@ -87,7 +87,7 @@ export default function BookPage() {
   useEffect(() => {
     async function fetchBook() {
       try {
-        const result = await getBookDetails({ googleBooksId: googleId });
+        const result = await getBookDetails({ olid: olid });
         if (result) {
           setBookData(result);
         }
@@ -98,12 +98,12 @@ export default function BookPage() {
       }
     }
     fetchBook();
-  }, [googleId, getBookDetails]);
+  }, [olid, getBookDetails]);
 
   const handleStatusChange = async (status) => {
     if (!bookData) return;
     const bookId = await getOrCreateBook({
-      googleBooksId: bookData.googleBooksId,
+      olid: bookData.olid,
       title: bookData.title,
       author: bookData.author,
       isbn: bookData.isbn,
@@ -131,7 +131,7 @@ export default function BookPage() {
     setSubmitting(true);
     try {
       const bookId = await getOrCreateBook({
-        googleBooksId: bookData.googleBooksId,
+        olid: bookData.olid,
         title: bookData.title,
         author: bookData.author,
         isbn: bookData.isbn,

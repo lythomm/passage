@@ -114,9 +114,9 @@ function HomeContent() {
         >
           {displayedBooks.map((book, index) => (
             <Link
-              key={book.googleBooksId}
-              href={`/books/${book.googleBooksId}`}
-              className="book-card group flex flex-col items-start text-left h-full"
+              key={book.olid || `book-${index}`}
+              href={book.olid ? `/books/${book.olid}` : "#"}
+              className={`book-card group flex flex-col items-start text-left h-full ${!book.olid ? "pointer-events-none opacity-50" : ""}`}
               style={{ animationDelay: `${index * 50}ms` }}
             >
               <EditorialCover
@@ -126,14 +126,11 @@ function HomeContent() {
                 className="w-full mb-4 md:mb-6 shadow-lg"
               />
               <div className="space-y-1 md:space-y-2 w-full">
-                <span className="text-[8px] md:text-[9px] uppercase tracking-widest text-accent font-bold">
-                  {book.categories?.[0] || "Littérature"}
-                </span>
                 <h3 className="text-base md:text-xl leading-tight group-hover:text-accent transition-colors line-clamp-2 font-serif font-medium">
                   {book.title}
                 </h3>
-                <p 
-                  className="text-xs md:text-sm opacity-50 truncate w-full" 
+                <p
+                  className="text-xs md:text-sm opacity-50 truncate w-full"
                   title={book.author}
                 >
                   {book.author}

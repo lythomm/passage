@@ -12,12 +12,12 @@ export default defineSchema({
     title: v.string(),
     author: v.string(),
     isbn: v.optional(v.union(v.string(), v.null())),
-    googleBooksId: v.string(),
+    olid: v.string(),
     coverUrl: v.optional(v.union(v.string(), v.null())),
     description: v.optional(v.union(v.string(), v.null())),
     pageCount: v.optional(v.number()),
     publishedDate: v.optional(v.string()),
-  }).index("by_google_id", ["googleBooksId"]),
+  }).index("by_olid", ["olid"]),
 
   reviews: defineTable({
     bookId: v.id("books"),
@@ -35,7 +35,7 @@ export default defineSchema({
     status: v.union(
       v.literal("want_to_read"),
       v.literal("currently_reading"),
-      v.literal("read")
+      v.literal("read"),
     ),
     updatedAt: v.number(),
   }).index("by_user_status", ["userId", "status"]),
